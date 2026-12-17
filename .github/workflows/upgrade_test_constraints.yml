@@ -2,8 +2,11 @@
 # validation of changes to this workflow or the compilation script.
 # constraints_trigger.yml handles PR labels and description edits. Its caller
 # name must be autofix.ci; reusable workflows inherit the caller's context.
-# All runs compile and validate the checked-out revision. Only the final
-# scheduled/manual push step receives bot tokens; PR updates use autofix.ci.
+# All runs compile and validate the checked-out revision. Code from the
+# dependencies that the upgrade job resolves must not run in the job that
+# holds the push tokens. Scheduled/manual runs therefore hand the changes to
+# the push job as a patch. Only the push job receives bot tokens; PR updates
+# use autofix.ci.
 name: Upgrade test constraints
 
 on:
@@ -74,8 +77,91 @@ jobs:
           commit-message: Update test constraints
           fail-fast: false
 
-      - name: Configure napari-bot remote
+      - name: Write constraints patch
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: git diff --binary > "${RUNNER_TEMP}/constraints.patch"
+
+      - name: Upload constraints patch
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: constraints-patch
+          path: ${{ runner.temp }}/constraints.patch
+          retention-days: 1
+
+  push:
+    name: Push constraints and open pull request
+    # This job runs only the scripts of its own checkout. From the upgrade
+    # job it takes only the patch, and only for the files in the list of
+    # the apply step.
+    needs: upgrade
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download constraints patch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: constraints-patch
+          path: ${{ runner.temp }}/constraints-patch
+
+      - name: Apply constraints patch
+        # The list below is the only list of files that the bot updates. A
+        # patch path outside the list stops the run. A deletion, a mode
+        # change, or a rename stops the run.
+        run: |
+          allowed=(
+            resources/constraints/constraints_py3.11.txt
+            resources/constraints/constraints_py3.12.txt
+            resources/constraints/constraints_py3.13.txt
+            resources/constraints/constraints_py3.14.txt
+            resources/constraints/constraints_py3.12_examples.txt
+            resources/constraints/constraints_py3.12_docs.txt
+            resources/requirements_pyrefly.txt
+            resources/requirements_tox.txt
+            src/napari_builtins/builtins.yaml
+          )
+          patch="${RUNNER_TEMP}/constraints-patch/constraints.patch"
+          git apply --allow-empty --numstat -z "${patch}" > "${RUNNER_TEMP}/numstat"
+          outside=0
+          while IFS= read -r -d '' entry; do
+            path=${entry#*$'\t'}
+            path=${path#*$'\t'}
+            listed=false
+            for allowed_path in "${allowed[@]}"; do
+              if [ "${path}" = "${allowed_path}" ]; then
+                listed=true
+              fi
+            done
+            if [ "${listed}" = false ]; then
+              printf '::error::the patch changes %q, which is not in the list of files that the bot updates\n' "${path}"
+              outside=1
+            fi
+          done < "${RUNNER_TEMP}/numstat"
+          if [ "${outside}" -ne 0 ]; then
+            exit 1
+          fi
+          git apply --allow-empty "${allowed[@]/#/--include=}" "${patch}"
+          summary=$(git diff --summary)
+          if [ -n "${summary}" ]; then
+            echo "${summary}"
+            echo "::error::the patch deletes, renames, or changes the mode of a file"
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Configure napari-bot remote
         # The helper reads the token only when git pushes in the final step.
         run: |
           git remote add napari-bot https://github.com/napari-bot/napari.git
@@ -85,9 +171,13 @@ jobs:
             '!f() { if [ "$1" = get ]; then printf "%s\n" "username=x-access-token" "password=${GHA_TOKEN_BOT_REPO}"; fi; }; f'
 
       - name: Push constraints and create or update pull request
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        # Only scheduled/manual runs receive bot tokens, in this step alone.
-        run: uv run tools/create_pr_or_update_existing_one.py
+        # The push script fails on a commit without changes.
+        run: |
+          if git diff --quiet; then
+            echo "::notice::the compiled constraints did not change"
+            exit 0
+          fi
+          uv run tools/create_pr_or_update_existing_one.py
         env:
           BRANCH: ${{ github.ref_name }}
           GHA_TOKEN_BOT_REPO: ${{ secrets.GHA_TOKEN_BOT_REPO }}
